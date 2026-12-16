@@ -38,3 +38,7 @@ sniffles_min_support: auto   # "auto" scales to read depth; or a number such as 
 #  1) a FASTA with the insert sequences (see config/insert_sequences.fasta.example)
 #  2) coordinates in config/insert_coordinates.csv
 insert_sequences_fasta: ""
+
+# Standard cleanup after a successful full run. Set false for debugging.
+# Filtered FASTQs are also treated as temporary when this is enabled.
+cleanup_after_run: true
