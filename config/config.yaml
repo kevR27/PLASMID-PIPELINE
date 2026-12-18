@@ -23,10 +23,13 @@ nanoplasty_genome_range_fraction: 0.05  # e.g., 6164 bp => 5856–6472 bp
 nanoplasty_use_full_dataset: true        # can be changed to false for subsampling
 nanoplasty_extend_seed_directly: false  # design-derived seed != same-sample sequence
 nanoplasty_save_assembled_reads: false
+nanoplasty_timeout_seconds: 3600       # maximum wall-clock time per attempt
+nanoplasty_max_empty_queries: 100       # maximum total empty BLAST query warnings (0 disables cutoff)
 
 # Extra assembly with Flye. It does NOT use the design or a seed, so it is an
 # independent cross-check of NANOPlasty. Enabled by default.
 run_flye: true
+flye_timeout_seconds: 7200              # maximum wall-clock time per attempt
 flye_max_coverage: 100       # Flye subsamples very deep data to this; 0 = no subsampling
 
 # Sniffles2: structural-variant candidates (>= min length) from the raw reads.
@@ -39,6 +42,10 @@ sniffles_min_support: auto   # "auto" scales to read depth; or a number such as 
 #  2) coordinates in config/insert_coordinates.csv
 insert_sequences_fasta: ""
 
-# Standard cleanup after a successful full run. Set false for debugging.
+# Standard cleanup after each sample completes. Set false for debugging.
 # Filtered FASTQs are also treated as temporary when this is enabled.
 cleanup_after_run: true
+
+
+# Enable only to migrate existing validated assemblies for the same unchanged input run.
+reuse_existing_assemblies: false

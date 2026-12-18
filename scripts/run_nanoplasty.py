@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
+from bounded_process import AssemblyFailure, bounded_run
 import uuid
 
 from Bio import SeqIO
@@ -78,12 +78,12 @@ def capture(native, expected, sample, output_fasta, source_report):
     choices = find_candidates(native, expected)
     if not choices:
         files = [str(x.relative_to(native)) for x in native.rglob('*') if x.is_file()]
-        raise RuntimeError('No near-expected-length NANOPlasty assembly FASTA was found. '
+        raise AssemblyFailure('No near-expected-length NANOPlasty assembly FASTA was found. '
                            'Inspect native output and log. Files: ' + repr(files[:30]))
     best_score = choices[0][0]
     best = [choice for choice in choices if choice[0] == best_score]
     if len(best) != 1:
-        raise RuntimeError('Ambiguous NANOPlasty final assemblies; manual review required: ' +
+        raise AssemblyFailure('Ambiguous NANOPlasty final assemblies; manual review required: ' +
                            repr([(str(x[1]), x[3]) for x in best]))
     _, source, record, length = best[0]
     selected_seq = str(record.seq).upper()
@@ -198,17 +198,8 @@ def run(a):
             redirect_output_config(config, native, attempt_native, staged_config)
             cmd = ['perl', str(script), '-c', str(staged_config)]
             print('Running:', ' '.join(cmd), flush=True)
-            # Keep the entire assembler output as a permanent per-attempt log.
-            with saved_log.open('w') as log, subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, bufsize=1) as proc:
-                for line in proc.stdout:
-                    print(line, end='', flush=True)
-                    log.write(line)
-                returncode = proc.wait()
-            if returncode:
-                raise RuntimeError(f'NANOPlasty exited with code {returncode}; '
-                                   f'inspect {saved_log}')
+            bounded_run(cmd, saved_log, getattr(a, 'timeout_seconds', 3600),
+                        getattr(a, 'max_empty_queries', 100), mirror=True)
 
             # Validate into private staged files. The public outputs are unchanged
             # until a real, near-expected-length assembly has been selected.
@@ -241,6 +232,9 @@ def run(a):
             os.replace(staged_report, report)
             status.write_text(f'SUCCESS\nlength_bp={length}\ncurrent_native={native}\n')
             print(f'Assembly promoted to {native}; outputs: {output}, {report}', flush=True)
+        except KeyboardInterrupt:
+            status.write_text('INTERRUPTED\n')
+            raise
         except Exception as exc:
             status.write_text(f'FAILED\n{type(exc).__name__}: {exc}\n')
             print(f'FAILED NANOPlasty attempt retained for review: {attempt}', flush=True)
@@ -256,6 +250,8 @@ def main():
     p.add_argument('--design-length', type=int, required=True)
     p.add_argument('--output-fasta', required=True)
     p.add_argument('--source-report', required=True)
+    p.add_argument('--timeout-seconds', type=int, default=3600)
+    p.add_argument('--max-empty-queries', type=int, default=100)
     p.add_argument('--capture-only', action='store_true',
                    help='Capture existing native/ without running NANOPlasty')
     a = p.parse_args()
@@ -270,3 +266,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+

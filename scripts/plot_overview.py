@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """One overview figure for all samples: identity to the design, and read depth."""
 import argparse
+import math
 from pathlib import Path
 
 import matplotlib
@@ -18,12 +19,22 @@ def main():
 
     rows = read_table(args.summary)
     x = list(range(len(rows)))
-    identities = [float(r['assembly_identity_percent']) for r in rows]
-    depths = [float(r['mapped_mean_depth']) if r['mapped_mean_depth'] != 'NA' else 0 for r in rows]
+    def number(value):
+        try:
+            return float(value)
+        except (ValueError, TypeError):
+            return float('nan')
+    identities = [number(r['assembly_identity_percent']) for r in rows]
+    depths = [number(r['mapped_mean_depth']) for r in rows]
 
     fig, (top, bottom) = plt.subplots(2, 1, figsize=(10, 6), sharex=True)
     top.bar(x, identities)
-    top.set_ylim(max(0, min(identities) - 1), 100.2)
+    valid = [v for v in identities if math.isfinite(v)]
+    top.set_ylim(max(0, min(valid) - 1) if valid else 0, 100.2)
+    for i, value in enumerate(identities):
+        if not math.isfinite(value):
+            top.text(i, .05, 'N/A', transform=top.get_xaxis_transform(),
+                     ha='center', va='bottom', fontsize=8)
     top.set_ylabel('Identity to design (%)')
     top.set_title('Assembled plasmids compared with their designs')
     bottom.bar(x, depths)
@@ -43,3 +54,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+

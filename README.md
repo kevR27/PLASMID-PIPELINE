@@ -61,7 +61,7 @@ python3 tests/test_scripts.py
 python3 -m unittest discover -s tests -v
 
 snakemake -s Snakefile \
-  results/tal_merrf_right_bc06/nanoplasty/assembly_raw_tal_merrf_right_bc06.fasta \
+  results/tal_merrf_right_bc06/analysis.done \
   --cores 16 --use-conda \
   --conda-prefix /path/to/snakemake_envs \
   --rerun-incomplete -p
@@ -77,25 +77,67 @@ seqkit stats results/tal_merrf_right_bc06/nanoplasty/assembly_raw_tal_merrf_righ
 
 `seqkit` is optional; if unavailable, use `grep -v '^>' ... | tr -d '\n' | wc -c`. The separate output-adapter script searches NANOPlasty's *native* output directory for an unambiguous near-expected-length single-contig assembly. It **rejects** seed/temporary/read FASTAs or multiple equally plausible completed assemblies, rather than silently substituting one. If NANOPlasty uses a different final filename on your installation, inspect the native output and update `scripts/run_nanoplasty.py` conservatively.
 
-**Important:** NANOPlasty has returned a 6,163-bp circularized barcode-06 assembly on the user's server, but other attempts completed without a final contig; full validation across all barcodes is incomplete. A nonzero return code, missing assembly, or ambiguous output correctly stops Snakemake, with native outputs preserved for diagnosis.
+**Important:** NANOPlasty has returned a 6,163-bp circularized barcode-06 assembly on the user's server, but other attempts completed without a final contig; full validation across all barcodes is incomplete. A nonzero return code, missing assembly, ambiguous output, timeout or repeated empty BLAST queries records a failed attempt without stopping the remaining samples. Native outputs are preserved for diagnosis.
 
-### Whole pipeline after first-sample success
+### Whole pipeline (including failed/partial samples)
 
 ```bash
-snakemake -s Snakefile -n --cores 32
-snakemake -s Snakefile --cores 32 --use-conda \
+snakemake -s Snakefile -n --cores 8
+snakemake -s Snakefile --cores 8 --use-conda \
   --conda-prefix /path/to/snakemake_envs \
   --rerun-incomplete -p
 ```
 
 The workflow is already a clean-run workflow: missing `results/` triggers the necessary assembly/validation steps. There is **no need to delete the original FASTQ data**, and avoid deleting existing useful results in future restarts. On NANOPlasty reruns, `scripts/run_nanoplasty.py` assembles in an isolated `attempts/run_*/native/` directory. It promotes successful results only after validation, archives a previous `native/`, and retains failed attempts and their logs. It does not erase a previously successful native assembly at the start of a retry.
 
+## Assembly failure handling and resuming
+
+Defaults: NANOPlasty stops after 3,600 seconds or 100 total empty-query BLAST
+warnings; Flye stops after 7,200 seconds. Adjust `nanoplasty_timeout_seconds`,
+`nanoplasty_max_empty_queries` (0 disables only the warning cutoff), and
+`flye_timeout_seconds` in config. An interrupted workflow is not a successful attempt.
+A missing executable, invalid configuration or other unexpected workflow error
+still stops the workflow instead of silently reporting a biological result.
+
+Each assembler records `attempt_status.json`. The selection checkpoint writes
+`results/<sample>/assembly/selection.json`:
+
+| Status | Meaning |
+| --- | --- |
+| BOTH_ASSEMBLIES | Both produced usable sequences; NANOPlasty remains primary. Compare actual observed sequences. |
+| NANOPLASTY_ONLY | NANOPlasty usable; Flye disabled, failed, or unresolved. |
+| FLYE_ONLY | Flye usable; NANOPlasty failed. No independent cross-check. |
+| FAILED | Neither assembler produced a usable sequence. Read-to-design QC still runs, but assembly-specific results are NOT_ASSESSED. |
+
+Flye single-contig tandem normalization can run without NANOPlasty. Graph
+reconstruction of multiple contigs still requires NANOPlasty concordance and is
+not an independent cross-check. A normalized tandem or graph reconstruction
+always requires read review. No design bases are substituted for missing
+assemblies. The summary records the primary assembler, assembly outcome,
+both attempt messages, Flye normalization, and cross-check availability.
+Replicate pairs with missing assemblies are marked NOT_ASSESSED.
+
+On upgrading an interrupted run with **unchanged reads, sample sheet, filtering,
+designs and assembly settings**, optionally use `--config reuse_existing_assemblies=true`.
+The wrapper checks existing raw outputs, native source or successful Flye log,
+and input modification times before reusing them. Otherwise it starts a fresh
+attempt; archived attempts and old results are retained. The option is off by
+default and should not be used for a new input run. Keep the same option when
+resuming the same migration. Use the same command with `--rerun-incomplete` to
+resume after interruption, not `--forceall`. To retry a failed assembler for
+one sample, explicitly target its attempt status and use `-R assemble_with_nanoplasty`
+or `-R assemble_with_flye`, with reuse disabled, then run the full workflow again.
+Only the attempts selected for the current run are considered; a failed sample's
+old derived assembly validation is archived under `previous_validation/`.
+Do not manually remove the raw FASTAs or normalization outputs; if removed,
+rerun the corresponding attempt/selection.
+
 ## Automatic cleanup
 
 Standard cleanup is enabled by default (`cleanup_after_run: true` in
 `config/config.yaml`). Snakemake removes the generated uncompressed filtered
-FASTQ once its last consumer finishes. After the full default workflow
-succeeds, the cleanup rule removes the five known Flye stage directories
+FASTQ once each sample finishes, including dynamically selected analysis.
+The per-sample completion rule removes the five known Flye stage directories
 (`00-assembly`, `10-consensus`, `20-repeat`, `30-contigger`, `40-polishing`),
 known temporary and BLAST database files from the current successful
 NANOPlasty native folder, and known leftover samtools/bcftools intermediates.
@@ -104,13 +146,11 @@ Unknown native files, failed attempts, prior assemblies, raw input FASTQs,
 reference and seed FASTAs, final assembly FASTAs, graphs, BAM/BAI, VCFs, plots,
 logs, tables, rotated references and Snakemake metadata are retained.
 
-The cleanup report is `results/summary/cleanup.done`. Cleanup does not run
-after a failed full workflow; already consumed temporary FASTQs can be
-regenerated from the original reads if needed. A Flye rerun may have to start
+Per-sample cleanup reports are in `results/<sample>/analysis.done`; the aggregate report is `results/summary/cleanup.done`. Successful samples are cleaned even if another sample fails; failed or unresolved assembler directories are retained. Temporary FASTQs can be regenerated from the original reads if needed. A Flye rerun may have to start
 from the beginning. To keep intermediates for debugging, set
 `cleanup_after_run: false` before starting (or use
 `--config cleanup_after_run=false`). To apply cleanup to an already completed
-run, enable the option and run `snakemake cleanup --cores 1 -R cleanup` from
+run, enable the option and run `snakemake --cores 1 -R sample_complete` from
 the project directory, when no other workflow is running. Unknown files
 generated by a particular assembler version are deliberately not deleted.
 
@@ -119,19 +159,20 @@ generated by a particular assembler version are deliberately not deleted.
 | Directory | Output and interpretation |
 | --- | --- |
 | `reads/` | Filtering statistics and length histogram |
+| `assembly/selection.json` | Assembly choice, cross-check availability, and failure status |
 | `nanoplasty/native/` | Most recently validated NANOPlasty native output |
 | `nanoplasty/attempts/` | Retained failed attempts, run logs, and previously successful native directories |
 | `nanoplasty/assembly_raw_<sample>.fasta` | Validated, single candidate extracted from native assembly |
 | `nanoplasty/assembly_source.tsv` | Source filename, record ID and length provenance |
 | `assembly/` | Primary assembly rotated/oriented to design (raw primary unchanged) |
 | `assembly_vs_design/` | Sequence differences, assembly-derived VCF, read support and circular-origin read evidence |
-| `alignments/` | `reads_to_assembly.bam` (filtered ONT reads aligned to the NANOPlasty-based assembled FASTA), `reads_to_design.bam`, `reads_to_rotated_design.bam`, depth and coverage; BAMs are coordinate-sorted and indexed for IGV |
+| `alignments/` | `reads_to_assembly.bam` (filtered ONT reads aligned to the selected observed assembly FASTA), `reads_to_design.bam`, `reads_to_rotated_design.bam`, depth and coverage; BAMs are coordinate-sorted and indexed for IGV |
 | `blast/` | Whole-plasmid and insert sequence checks |
 | `sniffles/` | Raw-read SV candidates aligned to design and rotated design |
 | `flye/assembly_raw/` | Unchanged Flye output (even when ~2× expected size) |
 | `flye/assembly_normalized.fasta` | One-copy sequence **only if** tandem copies pass validation |
 | `flye/copy_boundaries.tsv`, `copy_pairwise.tsv` | Boundary evidence and pairwise agreement across repeated units |
-| `flye/vs_design.tsv`, `vs_nanoplasty.tsv` | Independent Flye comparisons |
+| `flye/vs_design.tsv`, `vs_nanoplasty.tsv` | Flye comparisons when available; graph-selected concordance is not independent |
 | `plots/` | Per-sample read length/depth/difference visualizations |
 | `logs/` | Native stderr/stdout for tools and normalization |
 
@@ -175,7 +216,7 @@ when the full design and repeat screens otherwise pass.
 
 ### Repeat integrity screen (automatic; no annotation required)
 
-Every sample now produces `results/<sample>/repeat_integrity/summary.tsv`.
+Each sample with a usable assembly produces `results/<sample>/repeat_integrity/summary.tsv`.
 The screen finds candidate repetitive design intervals using recurrent 30-mers
 (at least three occurrences), anchors each candidate to unique exact flanks in
 the design-oriented assembly, and compares the extracted assembly sequence
@@ -226,3 +267,4 @@ number. The original `flye/assembly_raw/assembly.fasta` and GFA remain intact.
 The default workflow generates `results/<sample>/alignments/reads_to_assembly.bam` and its `.bam.bai` index by mapping the filtered original Nanopore reads against `results/<sample>/assembly/assembly_oriented.fasta` with `minimap2 -ax map-ont`. Open the BAM in IGV using **that same assembled FASTA** as the reference. This replaces the previous `assembly_to_design.bam` deliverable; it does **not** remove the sequence-level `assembly_vs_design/` comparison, because identifying differences relative to the intended plasmid is still essential.
 
 The separate `reads_to_design.bam` and `reads_to_rotated_design.bam` are retained for variant read support, read-depth summaries, repeat screening, Sniffles2, and reviewing the artificial origin of the circular design. Read-to-assembly mapping can confirm coverage and reveal inconsistencies with the consensus, but the reads were used to build that consensus; mapping them back is not independent proof of correct assembly, repeat copy number, or junction structure.
+

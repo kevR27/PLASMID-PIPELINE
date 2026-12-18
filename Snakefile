@@ -6,18 +6,19 @@ Overall tables and figure:         results/summary/
 Steps, in order (each is a "rule" below):
    1. filter_reads                 keep good reads, write read statistics
    2. write_nanoplasty_config       write NANOPlasty settings file
-   3. assemble_with_nanoplasty      de novo circular assembly (seed-assisted)
+   3. assemble_with_nanoplasty / assemble_with_flye / select_assembly
    4. orient_assembly              flip/rotate the assembly to match the design
    5. map_reads / map_reads_to_assembly  minimap2 alignments (BAM files for IGV)
    6. compare_assembly_to_design   base-by-base differences, VCF, read support
    7. blast_assembly_vs_design     BLAST of the assembly against the design
    8. check_inserts                are your inserts in the assembly?
    9. run_sniffles                 structural-variant candidates from the raw reads
-  10. (optional) assemble_with_flye / compare_flye   independent cross-check
+  10. (optional) Flye tandem normalization and cross-check (during selection)
   11. plot_sample / make_summary_table / plot_overview
 """
 import csv
 import glob
+import json
 import os
 import shlex
 from pathlib import Path
@@ -89,59 +90,59 @@ def insert_sequences_option(w):
     return f"--insert-sequences {shlex.quote(str(BASE / INSERT_SEQUENCES))}" if INSERT_SEQUENCES else ""
 
 
-# Files per sample that the summary table needs (names relative to results/<sample>/)
-SUMMARY_INPUTS = [
-    "reads/read_stats.tsv",
-    "nanoplasty/assembly_source.tsv",
-    "assembly/assembly_oriented.fasta",
-    "assembly/orientation.tsv",
-    "assembly_vs_design/summary.tsv",
-    "assembly_vs_design/differences.vcf",
-    "assembly_vs_design/reads_across_origin.tsv",
-    "alignments/read_coverage.tsv",
-    "blast/whole_plasmid_summary.tsv",
-    "blast/inserts_summary.tsv",
-    "repeat_integrity/summary.tsv",
-]
-if RUN_SNIFFLES:
-    SUMMARY_INPUTS.append("sniffles/summary.tsv")
-if RUN_FLYE:
-    SUMMARY_INPUTS += ["flye/normalization.tsv", "flye/orientation.tsv", "flye/vs_design.tsv", "flye/vs_nanoplasty.tsv"]
+# Each checkpoint determines whether assembly-dependent rules are applicable.
+def selection_path(w):
+    return checkpoints.select_assembly.get(sample=w.sample).output[0]
 
+def selected_assembly(w):
+    with open(selection_path(w)) as handle:
+        selected = json.load(handle)["selected_fasta"]
+    if not selected:
+        raise ValueError(f"No usable assembly for {w.sample}; see selection.json")
+    return selected
 
-# Cleanup must wait for the full analysis, including every sample and plot.
-FINAL_TARGETS = [
-    "results/summary/all_samples.tsv",
-    "results/summary/replicates.tsv",
-    "results/summary/overview.png",
-    "results/summary/overview.pdf",
-]
-FINAL_TARGETS += expand(
-    "results/{sample}/{file}", sample=SAMPLES, file=SUMMARY_INPUTS
-)
-FINAL_TARGETS += expand(
-    "results/{sample}/plots/{plot}.{extension}", sample=SAMPLES,
-    plot=["read_lengths", "depth", "differences"], extension=["png", "pdf"]
-)
-FINAL_TARGETS += expand(
-    "results/{sample}/alignments/reads_to_{reference}.{extension}",
-    sample=SAMPLES, reference=["design", "rotated_design", "assembly"],
-    extension=["bam", "bam.bai"]
-)
-FINAL_TARGETS += expand(
-    "results/{sample}/assembly_vs_design/read_support.tsv", sample=SAMPLES
-)
-if RUN_FLYE:
-    FINAL_TARGETS += expand(
-        "results/{sample}/flye/assembly_raw/{file}", sample=SAMPLES,
-        file=["assembly.fasta", "assembly_graph.gfa"]
-    )
-FINAL_TARGETS = list(dict.fromkeys(FINAL_TARGETS))
+def sample_targets(w):
+    selection = selection_path(w)
+    with open(selection) as handle:
+        state = json.load(handle)
+    names = [
+        "reads/read_stats.tsv", "reads/read_length_histogram.tsv",
+        "assembly_vs_design/reads_across_origin.tsv", "alignments/read_coverage.tsv",
+        "alignments/read_depth.tsv", "alignments/reads_to_design.bam",
+        "alignments/reads_to_design.bam.bai", "alignments/reads_to_rotated_design.bam",
+        "alignments/reads_to_rotated_design.bam.bai",
+        "plots/read_lengths.png", "plots/read_lengths.pdf", "plots/depth.png", "plots/depth.pdf",
+    ]
+    if RUN_SNIFFLES:
+        names.append("sniffles/summary.tsv")
+    if state["primary"] != "NONE":
+        names += [
+            "assembly/assembly_oriented.fasta", "assembly/orientation.tsv",
+            "assembly_vs_design/summary.tsv", "assembly_vs_design/differences.tsv",
+            "assembly_vs_design/differences.vcf", "assembly_vs_design/read_support.tsv",
+            "alignments/reads_to_assembly.bam", "alignments/reads_to_assembly.bam.bai",
+            "blast/whole_plasmid_summary.tsv", "blast/inserts_summary.tsv",
+            "repeat_integrity/summary.tsv",
+        ]
+    names += ["plots/differences.png", "plots/differences.pdf"]
+    return [f"results/{w.sample}/{name}" for name in names]
+
+def difference_input(w):
+    with open(selection_path(w)) as handle:
+        state = json.load(handle)
+    return [f"results/{w.sample}/assembly_vs_design/differences.tsv"] if state["primary"] != "NONE" else []
+
+def differences_option(w, input):
+    return "--differences " + shlex.quote(input.differences[0]) if input.differences else ""
+
+SAMPLE_DONE = expand("results/{sample}/analysis.done", sample=SAMPLES)
+FINAL_TARGETS = ["results/summary/all_samples.tsv", "results/summary/replicates.tsv",
+                 "results/summary/overview.png", "results/summary/overview.pdf"]
 
 
 rule all:
     input:
-        FINAL_TARGETS,
+        FINAL_TARGETS, SAMPLE_DONE,
         ["results/summary/cleanup.done"] if CLEANUP else []
 
 
@@ -201,23 +202,27 @@ rule write_nanoplasty_config:
 rule assemble_with_nanoplasty:
     input:
         config_file="work/{sample}/nanoplasty_config.txt",
-        fastq="work/{sample}/filtered_reads/reads.fastq"
+        fastq="work/{sample}/filtered_reads/reads.fastq",
+        seed=seed_fasta,
+        design=design_fasta,
+        code=["scripts/assembly_attempt.py", "scripts/run_nanoplasty.py", "scripts/bounded_process.py"]
     output:
-        assembly="results/{sample}/nanoplasty/assembly_raw_{sample}.fasta",
-        source="results/{sample}/nanoplasty/assembly_source.tsv"
+        status="results/{sample}/nanoplasty/attempt_status.json"
     params:
         script=str(config.get("nanoplasty_script", "tools/NANOPlasty/NANOPlasty0.4.pl")),
-        native=lambda w: str((BASE / "results" / w.sample / "nanoplasty" / "native").resolve()),
-        design_length=design_length
+        expected=design_length,
+        timeout=int(config.get("nanoplasty_timeout_seconds", 3600)),
+        warning_limit=int(config.get("nanoplasty_max_empty_queries", 100)),
+        reuse="yes" if config.get("reuse_existing_assemblies", False) else "no"
     threads: THREADS
     log:
         "results/{sample}/logs/nanoplasty.log"
     shell:
-        "python3 scripts/run_nanoplasty.py --script {params.script:q} "
-        "--config-file {input.config_file:q} --native-folder {params.native:q} "
-        "--sample {wildcards.sample:q} --design-length {params.design_length} "
-        "--output-fasta {output.assembly:q} --source-report {output.source:q} "
-        "> {log:q} 2>&1"
+        "python3 scripts/assembly_attempt.py --assembler nanoplasty --script {params.script:q} "
+        "--config-file {input.config_file:q} --reads {input.fastq:q} --seed {input.seed:q} "
+        "--design {input.design:q} --sample {wildcards.sample:q} --expected {params.expected} "
+        "--timeout {params.timeout} --max-empty-queries {params.warning_limit} "
+        "--reuse {params.reuse} --status {output.status:q} > {log:q} 2>&1"
 
 
 # ======================================================================================
@@ -225,7 +230,8 @@ rule assemble_with_nanoplasty:
 # ======================================================================================
 rule orient_assembly:
     input:
-        assembly="results/{sample}/nanoplasty/assembly_raw_{sample}.fasta",
+        assembly=selected_assembly,
+        selection=selection_path,
         design=design_fasta
     output:
         fasta="results/{sample}/assembly/assembly_oriented.fasta",
@@ -460,75 +466,42 @@ rule summarize_sniffles:
 # ======================================================================================
 rule assemble_with_flye:
     input:
-        fastq="work/{sample}/filtered_reads/reads.fastq"
+        fastq="work/{sample}/filtered_reads/reads.fastq",
+        design=design_fasta,
+        code=["scripts/assembly_attempt.py", "scripts/bounded_process.py"]
     output:
-        fasta="results/{sample}/flye/assembly_raw/assembly.fasta",
-        graph="results/{sample}/flye/assembly_raw/assembly_graph.gfa"
+        status="results/{sample}/flye/attempt_status.json"
     threads: THREADS
     params:
-        folder="results/{sample}/flye/assembly_raw",
-        # --genome-size only lets Flye subsample very deep data; 0 turns subsampling off
-        size_options=lambda w: (
-            f"--genome-size {design_length(w)} --asm-coverage {int(config.get('flye_max_coverage', 100))}"
-            if int(config.get("flye_max_coverage", 100)) > 0 else "")
+        expected=design_length,
+        coverage=int(config.get("flye_max_coverage", 100)),
+        timeout=int(config.get("flye_timeout_seconds", 7200)),
+        reuse="yes" if config.get("reuse_existing_assemblies", False) else "no"
     log:
         "results/{sample}/logs/flye.log"
     shell:
-        "flye --nano-hq {input.fastq:q} --out-dir {params.folder:q} --threads {threads} "
-        "{params.size_options} > {log:q} 2>&1; "
-        "test -s {output.fasta:q} && test -s {output.graph:q}"
+        "python3 scripts/assembly_attempt.py --assembler flye --reads {input.fastq:q} "
+        "--design {input.design:q} --sample {wildcards.sample:q} --expected {params.expected} "
+        "--coverage {params.coverage} --threads {threads} --timeout {params.timeout} "
+        "--reuse {params.reuse} --status {output.status:q} > {log:q} 2>&1"
 
 
-rule normalize_flye_assembly:
-    # Preserve the original Flye assembly. A single observed copy is retained only
-    # when a unique design anchor identifies near-length tandem units that agree.
-    # This is sequence normalization, NOT proof that the biological plasmid is monomeric.
+checkpoint select_assembly:
     input:
-        raw="results/{sample}/flye/assembly_raw/assembly.fasta",
-        graph="results/{sample}/flye/assembly_raw/assembly_graph.gfa",
-        nanoplasty="results/{sample}/nanoplasty/assembly_raw_{sample}.fasta",
-        design=design_fasta
+        nanoplasty="results/{sample}/nanoplasty/attempt_status.json",
+        flye=lambda w: [f"results/{w.sample}/flye/attempt_status.json"] if RUN_FLYE else [],
+        design=design_fasta,
+        code=["scripts/select_assembly.py", "scripts/normalize_flye_tandem.py",
+              "scripts/reconstruct_flye_graph.py", "scripts/orient_assembly.py", "scripts/compare_sequences.py"]
     output:
-        normalized="results/{sample}/flye/assembly_normalized.fasta",
-        report="results/{sample}/flye/normalization.tsv",
-        boundaries="results/{sample}/flye/copy_boundaries.tsv",
-        pairwise="results/{sample}/flye/copy_pairwise.tsv",
-        copies="results/{sample}/flye/copies.fasta"
+        "results/{sample}/assembly/selection.json"
+    params:
+        flye_option=lambda w, input: "--flye " + shlex.quote(input.flye[0]) if input.flye else ""
     log:
         "results/{sample}/logs/flye_normalization.log"
     shell:
-        "python3 scripts/normalize_flye_tandem.py --assembly {input.raw:q} "
-        "--graph {input.graph:q} --nanoplasty {input.nanoplasty:q} "
-        "--design {input.design:q} --sample {wildcards.sample:q} "
-        "--output-fasta {output.normalized:q} --report {output.report:q} "
-        "--boundaries {output.boundaries:q} --pairwise {output.pairwise:q} "
-        "--copies-fasta {output.copies:q} > {log:q} 2>&1"
-
-
-rule compare_flye:
-    # Orient the *normalized* Flye unit, then compare it against the design
-    # and independently generated NANOPlasty assembly. Keep Flye's raw contig.
-    input:
-        flye="results/{sample}/flye/assembly_normalized.fasta",
-        nanoplasty="results/{sample}/assembly/assembly_oriented.fasta",
-        design=design_fasta
-    output:
-        oriented="results/{sample}/flye/assembly_oriented.fasta",
-        orientation="results/{sample}/flye/orientation.tsv",
-        vs_design="results/{sample}/flye/vs_design.tsv",
-        vs_design_differences="results/{sample}/flye/vs_design_differences.tsv",
-        vs_nanoplasty="results/{sample}/flye/vs_nanoplasty.tsv",
-        vs_nanoplasty_differences="results/{sample}/flye/vs_nanoplasty_differences.tsv"
-    shell:
-        "python3 scripts/orient_assembly.py --assembly {input.flye:q} --design {input.design:q} "
-        "--name {wildcards.sample:q} --output-fasta {output.oriented:q} "
-        "--output-report {output.orientation:q}; "
-        "python3 scripts/compare_sequences.py --reference {input.design:q} "
-        "--other {output.oriented:q} --reference-label design --other-label flye "
-        "--summary {output.vs_design:q} --differences {output.vs_design_differences:q}; "
-        "python3 scripts/compare_sequences.py --reference {input.nanoplasty:q} "
-        "--other {output.oriented:q} --reference-label nanoplasty --other-label flye "
-        "--summary {output.vs_nanoplasty:q} --differences {output.vs_nanoplasty_differences:q}"
+        "python3 scripts/select_assembly.py --sample {wildcards.sample:q} --design {input.design:q} "
+        "--nanoplasty {input.nanoplasty:q} {params.flye_option} --output {output:q} > {log:q} 2>&1"
 
 
 # ======================================================================================
@@ -539,21 +512,26 @@ rule plot_sample:
         read_stats="results/{sample}/reads/read_stats.tsv",
         histogram="results/{sample}/reads/read_length_histogram.tsv",
         depth="results/{sample}/alignments/read_depth.tsv",
-        differences="results/{sample}/assembly_vs_design/differences.tsv"
+        differences=difference_input,
+        selection=selection_path,
+        code="scripts/plot_sample.py"
     output:
         expand("results/{{sample}}/plots/{plot}.{extension}",
                plot=["read_lengths", "depth", "differences"], extension=["png", "pdf"])
+    params:
+        differences=differences_option
     shell:
         "python3 scripts/plot_sample.py --sample {wildcards.sample:q} "
         "--read-stats {input.read_stats:q} --length-histogram {input.histogram:q} "
-        "--depth {input.depth:q} --differences {input.differences:q} "
+        "--depth {input.depth:q} {params.differences} "
         "--output-folder results/{wildcards.sample}/plots"
 
 
 rule make_summary_table:
     input:
         sample_sheet=str(BASE / "samples.csv"),
-        per_sample=expand("results/{sample}/{file}", sample=SAMPLES, file=SUMMARY_INPUTS)
+        per_sample=SAMPLE_DONE,
+        code="scripts/make_summary_table.py"
     output:
         summary="results/summary/all_samples.tsv",
         replicates="results/summary/replicates.tsv"
@@ -577,121 +555,30 @@ rule plot_overview:
 
 
 # ======================================================================================
-# 12. Standard cleanup (only after the full analysis succeeds)
+# 12. Per-sample completion and cleanup. The explicit FASTQ dependency keeps
+# the temporary FASTQ available while the checkpoint discovers downstream jobs.
 # ======================================================================================
+rule sample_complete:
+    input:
+        selection=selection_path,
+        targets=sample_targets,
+        fastq="work/{sample}/filtered_reads/reads.fastq",
+        code="scripts/cleanup_sample.py"
+    output:
+        "results/{sample}/analysis.done"
+    params:
+        enabled="yes" if CLEANUP else "no"
+    shell:
+        "python3 scripts/cleanup_sample.py --selection {input.selection:q} "
+        "--output {output:q} --enabled {params.enabled}"
+
+
 rule cleanup:
     input:
-        FINAL_TARGETS
+        FINAL_TARGETS, SAMPLE_DONE
     output:
         "results/summary/cleanup.done"
     run:
-        import shutil
-        import tempfile
-
-        removed = []
-        skipped = []
-        flye_stages = ("00-assembly", "10-consensus", "20-repeat",
-                       "30-contigger", "40-polishing")
-        # Only known temporary files and nucleotide BLAST database components.
-        # Keep all native FASTAs, alternative assemblies, configs and logs.
-        np_temp_suffixes = {
-            ".tmp", ".temp", ".nhr", ".nin", ".nsq", ".ndb", ".not",
-            ".ntf", ".nto", ".nal", ".njs", ".nog", ".nos", ".nsi", ".nsd",
-        }
-
-        def safe_path(path):
-            # Never follow symlinked directories or delete symlinked files.
-            return not any(p.is_symlink() for p in (path, *path.parents))
-
-        def remove_file(path):
-            if safe_path(path) and path.is_file():
-                path.unlink()
-                removed.append(str(path))
-
-        def clean_flye(folder):
-            if not safe_path(folder) or not folder.is_dir():
-                return
-            required = [folder / "assembly.fasta", folder / "assembly_graph.gfa"]
-            if not all(p.is_file() and p.stat().st_size > 0 for p in required):
-                skipped.append(f"{folder}: missing final assembly or graph")
-                return
-
-            stages = [folder / name for name in flye_stages
-                      if (folder / name).is_dir() and safe_path(folder / name)]
-            if not stages:
-                return
-
-            # Final Flye files can be links into a stage directory. Copy the
-            # linked data before deletion, preserving file contents and mtime.
-            # If a retained directory/dangling link refers into a stage, keep
-            # that stage instead of risking broken outputs.
-            protected = set()
-            stage_paths = {stage: stage.resolve() for stage in stages}
-            for root, dirs, names in os.walk(folder, followlinks=False):
-                root = Path(root)
-                if root == folder:
-                    dirs[:] = [name for name in dirs if name not in flye_stages]
-                for name in dirs + names:
-                    link = root / name
-                    if not link.is_symlink():
-                        continue
-                    target = link.resolve()
-                    affected = {stage for stage, real in stage_paths.items()
-                                if target == real or real in target.parents}
-                    if not affected:
-                        continue
-                    if not link.is_file():
-                        protected.update(affected)
-                        continue
-                    # Atomic replacement of the link with an independent file.
-                    fd, tmp_name = tempfile.mkstemp(prefix=".cleanup_", dir=link.parent)
-                    os.close(fd)
-                    tmp = Path(tmp_name)
-                    try:
-                        shutil.copy2(target, tmp)
-                        os.replace(tmp, link)
-                    finally:
-                        if tmp.exists():
-                            tmp.unlink()
-
-            for stage in stages:
-                if stage in protected:
-                    skipped.append(f"{stage}: retained output links into this stage")
-                    continue
-                shutil.rmtree(stage)
-                removed.append(str(stage))
-
-        if CLEANUP:
-            for sample in SAMPLES:
-                sample_dir = Path("results") / sample
-                if not safe_path(sample_dir) or not sample_dir.is_dir():
-                    skipped.append(f"{sample_dir}: missing or symlinked sample directory")
-                    continue
-
-                if RUN_FLYE:
-                    clean_flye(sample_dir / "flye" / "assembly_raw")
-
-                # Never touch failed attempts or archived native assemblies.
-                native = sample_dir / "nanoplasty" / "native"
-                if safe_path(native) and native.is_dir():
-                    for path in native.rglob("*"):
-                        if path.suffix.lower() in np_temp_suffixes:
-                            remove_file(path)
-
-                # Usually already removed by samtools/bcftools on success.
-                # Remove only known leftover sort and normalization filenames.
-                alignments = sample_dir / "alignments"
-                for path in alignments.glob("reads_to_*.bam.tmp.*.bam"):
-                    remove_file(path)
-                remove_file(sample_dir / "assembly_vs_design" /
-                            "differences.vcf.unnormalized")
-
         with open(output[0], "w") as handle:
-            handle.write(f"Cleanup enabled: {CLEANUP}\n")
-            handle.write(f"Removed {len(removed)} files/directories\n")
-            for path in removed:
-                handle.write(f"REMOVED\t{path}\n")
-            for path in skipped:
-                handle.write(f"SKIPPED\t{path}\n")
-
-        print(f"Cleanup complete: {len(removed)} files/directories removed.")
+            for path in SAMPLE_DONE:
+                handle.write(path + "\t" + json.dumps(json.loads(Path(path).read_text())) + "\n")

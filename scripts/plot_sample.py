@@ -75,14 +75,24 @@ def plot_differences(args, stem, design_length):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    for name in ('sample', 'read-stats', 'length-histogram', 'depth', 'differences', 'output-folder'):
+    for name in ('sample', 'read-stats', 'length-histogram', 'depth', 'output-folder'):
         parser.add_argument('--' + name, required=True)
+    parser.add_argument('--differences')
     args = parser.parse_args()
     design_length = int(read_table(args.read_stats)[0]['design_length_bp'])
     plot_read_lengths(args, f'{args.output_folder}/read_lengths')
     plot_depth(args, f'{args.output_folder}/depth', design_length)
-    plot_differences(args, f'{args.output_folder}/differences', design_length)
+    if args.differences:
+        plot_differences(args, f'{args.output_folder}/differences', design_length)
+    else:
+        fig, ax = plt.subplots(figsize=(6, 4))
+        ax.axis('off')
+        ax.text(.5, .5, 'Assembly unavailable — differences not assessed',
+                wrap=True, ha='center', va='center', transform=ax.transAxes)
+        ax.set_title(args.sample)
+        save(fig, f'{args.output_folder}/differences')
 
 
 if __name__ == '__main__':
     main()
+

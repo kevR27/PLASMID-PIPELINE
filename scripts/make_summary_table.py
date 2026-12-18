@@ -11,6 +11,7 @@ The column `needs_review` is YES when any of these is true:
 """
 import argparse
 import csv
+import json
 from itertools import combinations
 from pathlib import Path
 
@@ -40,11 +41,38 @@ def summarize_sample(sample_row, results, use_sniffles, use_flye):
     sample = sample_row['sample']
     folder = results / sample
     reads = first_row(folder / 'reads' / 'read_stats.tsv')
-    nanoplasty_source = first_row(folder / 'nanoplasty' / 'assembly_source.tsv')
-    orientation = first_row(folder / 'assembly' / 'orientation.tsv')
-    versus_design = first_row(folder / 'assembly_vs_design' / 'summary.tsv')
+    selection_file = folder / 'assembly' / 'selection.json'
+    selection = json.loads(selection_file.read_text()) if selection_file.is_file() else None
+    primary = selection['primary'] if selection else 'NANOPlasty'
     origin = first_row(folder / 'assembly_vs_design' / 'reads_across_origin.tsv')
     coverage = read_coverage_table(folder / 'alignments' / 'read_coverage.tsv')
+    if primary == 'NONE':
+        row = dict(sample=sample, barcode=sample_row['barcode'], construct=sample_row['construct'],
+                   assembler='NONE', nanoplasty_source='NOT_ASSESSED',
+                   expected_length_bp=sample_row['expected_length_bp'],
+                   reads_crossing_origin=origin['alignments_crossing_origin'],
+                   estimated_depth=reads['estimated_depth'],
+                   mapped_coverage_percent=coverage.get('coverage', 'NA'),
+                   mapped_mean_depth=coverage.get('meandepth', 'NA'))
+        for column in ('assembly_length_bp', 'contigs', 'orientation_status',
+                       'identical_circular_sequence', 'assembly_identity_percent', 'substituted_bp',
+                       'inserted_bp', 'deleted_bp', 'number_of_differences', 'vcf_records',
+                       'blast_best_hit_identity_percent', 'blast_best_hit_query_coverage_percent',
+                       'blast_all_hits_query_coverage_percent', 'inserts_checked',
+                       'inserts_found_full_length', 'insert_validation_status',
+                       'repeat_candidate_regions', 'repeat_candidate_regions_matching',
+                       'repeat_min_spanning_alignments', 'repeat_integrity_status',
+                       'whole_construct_match'):
+            row[column] = 'NOT_ASSESSED'
+        row.update(retention_screen_result='ASSEMBLY_FAILED', needs_review='YES')
+        add_sniffles(row, folder, use_sniffles)
+        add_assembly_status(row, folder, selection, use_flye)
+        return row
+
+    nanoplasty_source = (first_row(folder / 'nanoplasty' / 'assembly_source.tsv')
+                         if primary == 'NANOPlasty' else {})
+    orientation = first_row(folder / 'assembly' / 'orientation.tsv')
+    versus_design = first_row(folder / 'assembly_vs_design' / 'summary.tsv')
     blast = first_row(folder / 'blast' / 'whole_plasmid_summary.tsv')
 
     insert_rows = [r for r in read_table(folder / 'blast' / 'inserts_summary.tsv')
@@ -62,7 +90,7 @@ def summarize_sample(sample_row, results, use_sniffles, use_flye):
 
     row = dict(
         sample=sample, barcode=sample_row['barcode'], construct=sample_row['construct'],
-        assembler='NANOPlasty 0.4', nanoplasty_source=nanoplasty_source['source_fasta'],
+        assembler=primary, nanoplasty_source=nanoplasty_source.get('source_fasta', 'NOT_ASSESSED'),
         expected_length_bp=sample_row['expected_length_bp'],
         assembly_length_bp=versus_design['assembly_bp'],
         contigs=orientation['number_of_contigs'], orientation_status=orientation['status'],
@@ -94,26 +122,15 @@ def summarize_sample(sample_row, results, use_sniffles, use_flye):
                                  'DESIGN_MATCH_LIMITED_READ_SUPPORT' if limited_repeat_support
                                  else 'DESIGN_MATCH_WITH_SPANNING_ALIGNMENTS'))
 
-    if use_sniffles:
-        sniffles = first_row(folder / 'sniffles' / 'summary.tsv')
-        row.update(sniffles_calls_on_design=sniffles['calls_on_design'],
-                   sniffles_calls_on_rotated_design=sniffles['calls_on_rotated_design'])
-    else:
-        row.update(sniffles_calls_on_design='NOT_RUN', sniffles_calls_on_rotated_design='NOT_RUN')
-
-    flye_agrees = True
-    if use_flye:
-        flye_orientation = first_row(folder / 'flye' / 'orientation.tsv')
-        flye_vs_design = first_row(folder / 'flye' / 'vs_design.tsv')
-        flye_vs_nanoplasty = first_row(folder / 'flye' / 'vs_nanoplasty.tsv')
-        flye_agrees = flye_vs_nanoplasty['identical'] == 'YES'
-        row.update(flye_contigs=flye_orientation['number_of_contigs'],
-                   flye_identity_to_design_percent=flye_vs_design['identity_percent'],
-                   flye_identity_to_nanoplasty_percent=flye_vs_nanoplasty['identity_percent'],
-                   flye_agrees_with_nanoplasty='YES' if flye_agrees else 'NO')
-
+    add_sniffles(row, folder, use_sniffles)
+    add_assembly_status(row, folder, selection, use_flye)
+    flye_agrees = not use_flye or row.get('flye_agrees_with_nanoplasty') == 'YES'
+    limited_assembly = bool(selection and (
+        (selection['independent_crosscheck'] != 'YES')
+        or selection['primary'] == 'Flye'
+        or (selection['flye_normalization'].startswith(('putative_tandem', 'graph_reconstructed')))))
     problem = (orientation['needs_review'] == 'YES' or versus_design['identical'] != 'YES'
-               or not flye_agrees or (insert_rows and inserts_found < len(insert_rows))
+               or not flye_agrees or limited_assembly or (insert_rows and inserts_found < len(insert_rows))
                or repeat_review or limited_repeat_support)
     row['whole_construct_match'] = ('YES' if versus_design['identical'] == 'YES' else 'NO')
     row['retention_screen_result'] = ('CONSISTENT_WITH_DESIGN_AND_REPEATS'
@@ -122,11 +139,60 @@ def summarize_sample(sample_row, results, use_sniffles, use_flye):
     return row
 
 
+def add_sniffles(row, folder, use_sniffles):
+    if use_sniffles:
+        sniffles = first_row(folder / 'sniffles' / 'summary.tsv')
+        row.update(sniffles_calls_on_design=sniffles['calls_on_design'],
+                   sniffles_calls_on_rotated_design=sniffles['calls_on_rotated_design'])
+    else:
+        row.update(sniffles_calls_on_design='NOT_RUN', sniffles_calls_on_rotated_design='NOT_RUN')
+
+
+def add_assembly_status(row, folder, selection, use_flye):
+    if selection:
+        row.update(assembly_status=selection['assembly_status'],
+                   selected_assembly=selection['selected_fasta'] or 'NOT_ASSESSED',
+                   nanoplasty_status=selection['nanoplasty']['status'],
+                   nanoplasty_message=selection['nanoplasty']['message'],
+                   nanoplasty_reused=selection['nanoplasty']['reused'],
+                   flye_status=selection['flye']['status'],
+                   flye_message=selection['flye']['message'],
+                   flye_reused=selection['flye']['reused'],
+                   flye_raw_lengths_bp=';'.join(map(str, selection['flye']['raw_lengths_bp'])) or 'NOT_ASSESSED',
+                   flye_normalization=selection['flye_normalization'],
+                   flye_normalization_message=selection['flye_normalization_message'],
+                   independent_crosscheck=selection['independent_crosscheck'])
+    row.update(flye_contigs='NOT_ASSESSED', flye_identity_to_design_percent='NOT_ASSESSED',
+               flye_identity_to_nanoplasty_percent='NOT_ASSESSED',
+               flye_agrees_with_nanoplasty='NOT_ASSESSED')
+    if not use_flye:
+        return
+    if not selection or selection['flye_normalization'] not in ('NOT_ASSESSED', 'UNRESOLVED'):
+        flye_orientation = first_row(folder / 'flye' / 'orientation.tsv')
+        flye_vs_design = first_row(folder / 'flye' / 'vs_design.tsv')
+        row.update(flye_contigs=flye_orientation['number_of_contigs'],
+                   flye_identity_to_design_percent=flye_vs_design['identity_percent'])
+    if not selection or selection['flye_agrees_with_nanoplasty'] != 'NOT_ASSESSED':
+        comparison = first_row(folder / 'flye' / 'vs_nanoplasty.tsv')
+        row.update(flye_identity_to_nanoplasty_percent=comparison['identity_percent'],
+                   flye_agrees_with_nanoplasty=comparison['identical'])
+
+
 def compare_replicates(samples, results):
     """Compare every pair of barcodes that carry the same construct."""
     rows = []
     for a, b in combinations(samples, 2):
         if a['construct'] != b['construct']:
+            continue
+        unavailable = []
+        for sample in (a, b):
+            selection_file = results / sample['sample'] / 'assembly' / 'selection.json'
+            if selection_file.is_file() and json.loads(selection_file.read_text())['primary'] == 'NONE':
+                unavailable.append(sample['sample'])
+        if unavailable:
+            rows.append(dict(construct=a['construct'], barcode_a=a['barcode'], barcode_b=b['barcode'],
+                             identical_circular_sequence='NOT_ASSESSED', identity_percent='NOT_ASSESSED',
+                             number_of_differences='NOT_ASSESSED'))
             continue
         seq_a = read_single_sequence(results / a['sample'] / 'assembly' / 'assembly_oriented.fasta')
         seq_b = read_single_sequence(results / b['sample'] / 'assembly' / 'assembly_oriented.fasta')
@@ -151,7 +217,7 @@ def main():
         samples = list(csv.DictReader(handle))
 
     rows = [summarize_sample(s, results, args.sniffles == 'yes', args.flye == 'yes') for s in samples]
-    write_table(args.summary_out, rows, list(rows[0]))
+    write_table(args.summary_out, rows, list(dict.fromkeys(k for row in rows for k in row)))
     replicates = compare_replicates(samples, results)
     write_table(args.replicates_out, replicates,
                 ['construct', 'barcode_a', 'barcode_b', 'identical_circular_sequence',
@@ -160,3 +226,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+
