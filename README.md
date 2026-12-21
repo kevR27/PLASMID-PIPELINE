@@ -144,7 +144,8 @@ The result-only cleanup uses an allowlist within assembler-owned payloads:
 - NANOPlasty current `native/`, failed attempt `native/`, and archived
   `previous_native_*/`: keep the exact native FASTA cited in the source report,
   small assembly-named candidate FASTAs, native logs/configs/status files.
-  Remove everything else, including `TMP`, `tmp`, `BLAST_DB_NP`, other
+  Remove everything else, including `TMP`, `tmp`, `TMP_SEQUENCES_NP`,
+  all `tmp*` and `blast_db*` directories (case-insensitive), other
   intermediate folders, temporary sequence collections, and unrecognized
   temporary text/document files.
 - Flye current/failed `assembly_raw/` and archived `previous_raw_*/`: retain

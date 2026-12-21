@@ -17,6 +17,10 @@ FLYE_RESULTS = {
     "assembly.fasta", "assembly_graph.gfa", "assembly_graph.gv",
     "assembly_info.txt", "flye.log", "params.json",
 }
+# Case-insensitive temporary directory markers, including TMP_SEQUENCES_NP,
+# tmp*, TMP*, BLAST_DB_NP and blast_db*. Never retain candidates inside them.
+NP_TEMP_DIRECTORY_MARKERS = ("tmp", "temp", "blast", "database")
+
 NP_EXCLUDE = ("assembled_read", "reads", "read_", "tmp", "seed", "query",
               "reference", "quality", "blast_db", "database", "partial")
 
@@ -49,7 +53,7 @@ def np_keep(folder, source=None, max_size=1_000_000):
         # Native query/BLAST and temporary directories never contain candidates
         # accepted by the NANOPlasty output adapter.
         dirs[:] = [name for name in dirs if
-                   not any(word in name.lower() for word in ("tmp", "temp", "blast", "database"))
+                   not any(word in name.lower() for word in NP_TEMP_DIRECTORY_MARKERS)
                    and not (root / name).is_symlink()]
         for name in names:
             path = root / name

@@ -53,6 +53,28 @@ class CleanupTests(unittest.TestCase):
         self.file("assembly/selection.json", json.dumps(self.state))
         self.file("analysis.done", json.dumps({"assembly_status": "BOTH_ASSEMBLIES"}))
 
+    def test_nanoplasty_tmp_sequences_directories(self):
+        self.populate()
+        payloads = ("nanoplasty/native",
+                    "nanoplasty/attempts/run_old/native",
+                    "nanoplasty/attempts/previous_native_old")
+        folders = ("TMP_SEQUENCES_NP", "tmp_sequences_np",
+                   "TMP_other", "BLAST_DB_NP", "blast_db_other")
+        for payload in payloads:
+            for folder in folders:
+                # A misleading assembly filename must not protect a temporary directory.
+                self.file(f"{payload}/{folder}/Assembly_final_example.fasta", ">a\\nACGT\\n")
+                self.file(f"{payload}/{folder}/query.seq")
+                self.file(f"{payload}/{folder}/dump.doc")
+        removed, skipped = cleanup(self.sample, self.state, True)
+        self.assertTrue(removed)
+        self.assertFalse(skipped)
+        for payload in payloads:
+            for folder in folders:
+                self.assertFalse((self.sample / payload / folder).exists())
+        self.assertTrue((self.sample / "nanoplasty/native/Assembly_final_sample.fasta").is_file())
+        self.assertTrue((self.sample / "nanoplasty/assembly_source.tsv").is_file())
+
     def test_compact_current_and_old(self):
         self.populate()
         sentinel = self.root / "original.fastq"
