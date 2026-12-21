@@ -77,7 +77,7 @@ seqkit stats results/tal_merrf_right_bc06/nanoplasty/assembly_raw_tal_merrf_righ
 
 `seqkit` is optional; if unavailable, use `grep -v '^>' ... | tr -d '\n' | wc -c`. The separate output-adapter script searches NANOPlasty's *native* output directory for an unambiguous near-expected-length single-contig assembly. It **rejects** seed/temporary/read FASTAs or multiple equally plausible completed assemblies, rather than silently substituting one. If NANOPlasty uses a different final filename on your installation, inspect the native output and update `scripts/run_nanoplasty.py` conservatively.
 
-**Important:** NANOPlasty has returned a 6,163-bp circularized barcode-06 assembly on the user's server, but other attempts completed without a final contig; full validation across all barcodes is incomplete. A nonzero return code, missing assembly, ambiguous output, timeout or repeated empty BLAST queries records a failed attempt without stopping the remaining samples. Native outputs are preserved for diagnosis.
+**Important:** NANOPlasty has returned a 6,163-bp circularized barcode-06 assembly on the user's server, but other attempts completed without a final contig; full validation across all barcodes is incomplete. A nonzero return code, missing assembly, ambiguous output, timeout or repeated empty BLAST queries records a failed attempt without stopping the remaining samples. Native outputs are available during analysis; result-only cleanup retains assembly evidence and logs, but removes intermediates once the sample finishes.
 
 ### Whole pipeline (including failed/partial samples)
 
@@ -88,7 +88,7 @@ snakemake -s Snakefile --cores 8 --use-conda \
   --rerun-incomplete -p
 ```
 
-The workflow is already a clean-run workflow: missing `results/` triggers the necessary assembly/validation steps. There is **no need to delete the original FASTQ data**, and avoid deleting existing useful results in future restarts. On NANOPlasty reruns, `scripts/run_nanoplasty.py` assembles in an isolated `attempts/run_*/native/` directory. It promotes successful results only after validation, archives a previous `native/`, and retains failed attempts and their logs. It does not erase a previously successful native assembly at the start of a retry.
+The workflow is already a clean-run workflow: missing `results/` triggers the necessary assembly/validation steps. There is **no need to delete the original FASTQ data**, and avoid deleting existing useful results in future restarts. On NANOPlasty reruns, `scripts/run_nanoplasty.py` assembles in an isolated `attempts/run_*/native/` directory. It promotes successful results only after validation, archives a previous `native/`, and retains failed attempts until sample completion. Afterwards, only assembly evidence, provenance and logs are kept inside these payloads. It does not erase a previously successful native assembly at the start of a retry.
 
 ## Assembly failure handling and resuming
 
@@ -132,27 +132,54 @@ old derived assembly validation is archived under `previous_validation/`.
 Do not manually remove the raw FASTAs or normalization outputs; if removed,
 rerun the corresponding attempt/selection.
 
-## Automatic cleanup
+## Automatic cleanup (results only)
 
-Standard cleanup is enabled by default (`cleanup_after_run: true` in
-`config/config.yaml`). Snakemake removes the generated uncompressed filtered
-FASTQ once each sample finishes, including dynamically selected analysis.
-The per-sample completion rule removes the five known Flye stage directories
-(`00-assembly`, `10-consensus`, `20-repeat`, `30-contigger`, `40-polishing`),
-known temporary and BLAST database files from the current successful
-NANOPlasty native folder, and known leftover samtools/bcftools intermediates.
-Final Flye files linked to a stage are copied before removing that stage.
-Unknown native files, failed attempts, prior assemblies, raw input FASTQs,
-reference and seed FASTAs, final assembly FASTAs, graphs, BAM/BAI, VCFs, plots,
-logs, tables, rotated references and Snakemake metadata are retained.
+By default (`cleanup_after_run: true` in `config/config.yaml`), each completed
+sample is compacted after all applicable validation and plotting jobs finish,
+even if one or both assemblers failed. Deletion is permanent. Original reads,
+reference/seed inputs, and workflow-managed analysis outputs are outside its scope.
 
-Per-sample cleanup reports are in `results/<sample>/analysis.done`; the aggregate report is `results/summary/cleanup.done`. Successful samples are cleaned even if another sample fails; failed or unresolved assembler directories are retained. Temporary FASTQs can be regenerated from the original reads if needed. A Flye rerun may have to start
-from the beginning. To keep intermediates for debugging, set
-`cleanup_after_run: false` before starting (or use
-`--config cleanup_after_run=false`). To apply cleanup to an already completed
-run, enable the option and run `snakemake --cores 1 -R sample_complete` from
-the project directory, when no other workflow is running. Unknown files
-generated by a particular assembler version are deliberately not deleted.
+The result-only cleanup uses an allowlist within assembler-owned payloads:
+
+- NANOPlasty current `native/`, failed attempt `native/`, and archived
+  `previous_native_*/`: keep the exact native FASTA cited in the source report,
+  small assembly-named candidate FASTAs, native logs/configs/status files.
+  Remove everything else, including `TMP`, `tmp`, `BLAST_DB_NP`, other
+  intermediate folders, temporary sequence collections, and unrecognized
+  temporary text/document files.
+- Flye current/failed `assembly_raw/` and archived `previous_raw_*/`: retain
+  `assembly.fasta`, `assembly_graph.gfa`, `assembly_graph.gv`,
+  `assembly_info.txt`, `flye.log`, and `params.json` if present. All other
+  contents are removed, including intermediate stage folders. Retained
+  internal file symlinks are copied before their targets are removed.
+- Keep attempt-level configuration, stdout logs, status, previous selected
+  assemblies and source reports. Keep downstream assembly FASTAs, normalization
+  tables, BAM/BAI, variants, BLAST results, read QC, plots, and previous validation
+  results. Generated filtered FASTQs are handled by Snakemake's temporary-file
+  mechanism; known leftover samtools/bcftools files are also removed.
+
+If a selected native source cannot be verified or a retained link points outside
+its payload, cleanup conservatively skips that payload and records the reason.
+After cleanup, an assembler rerun may have to start from the original reads.
+For debugging, set `cleanup_after_run: false` before starting.
+
+Per-sample cleanup reports are in `results/<sample>/analysis.done`; the
+workflow aggregate report is `results/summary/cleanup.done`.
+
+### Compact already completed samples without rerunning assembly
+
+Stop the running workflow first. From the project root, preview the paths
+that would be removed, then apply the deletion:
+
+```bash
+python3 scripts/cleanup_sample.py --results-folder results
+python3 scripts/cleanup_sample.py --results-folder results --apply
+```
+
+This manual mode only processes samples with matching, current completion markers.
+It updates per-sample cleanup reports but does not refresh the aggregate report
+until the workflow's aggregate cleanup rule runs. Incomplete samples are skipped.
+Do not run manual cleanup concurrently with an assembler or Snakemake.
 
 ## Pipeline outputs (one sample)
 
@@ -161,7 +188,7 @@ generated by a particular assembler version are deliberately not deleted.
 | `reads/` | Filtering statistics and length histogram |
 | `assembly/selection.json` | Assembly choice, cross-check availability, and failure status |
 | `nanoplasty/native/` | Most recently validated NANOPlasty native output |
-| `nanoplasty/attempts/` | Retained failed attempts, run logs, and previously successful native directories |
+| `nanoplasty/attempts/` | Attempt logs, configurations, statuses, and retained assembly evidence (intermediates removed after sample completion) |
 | `nanoplasty/assembly_raw_<sample>.fasta` | Validated, single candidate extracted from native assembly |
 | `nanoplasty/assembly_source.tsv` | Source filename, record ID and length provenance |
 | `assembly/` | Primary assembly rotated/oriented to design (raw primary unchanged) |
