@@ -72,8 +72,6 @@ if insert_fasta:
 
 # --- programs ---------------------------------------------------------------------------
 programs = ['snakemake', 'perl', 'kalign', 'minimap2', 'samtools', 'bcftools', 'blastn']
-if config.get('run_sniffles', True):
-    programs.append('sniffles')
 if config.get('run_flye', False):
     programs.append('flye')
 # NANOPlasty is an upstream Perl script, not a Conda executable.
@@ -97,3 +95,4 @@ if problems:
         print('PROBLEM:', problem, file=sys.stderr)
     sys.exit(1)
 print(f'All good: {len(samples)} samples, designs, seeds, FASTQ files, insert files and programs.')
+

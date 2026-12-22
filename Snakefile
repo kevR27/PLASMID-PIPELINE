@@ -12,7 +12,7 @@ Steps, in order (each is a "rule" below):
    6. compare_assembly_to_design   base-by-base differences, VCF, read support
    7. blast_assembly_vs_design     BLAST of the assembly against the design
    8. check_inserts                are your inserts in the assembly?
-   9. run_sniffles                 structural-variant candidates from the raw reads
+   9. call_small_variants          haploid SNV/indel candidates from the raw reads
   10. (optional) Flye tandem normalization and cross-check (during selection)
   11. plot_sample / make_summary_table / plot_overview
 """
@@ -38,11 +38,9 @@ if not SAMPLES:
     raise ValueError("samples.csv has no rows")
 
 THREADS = int(config.get("threads", 4))
-RUN_SNIFFLES = bool(config.get("run_sniffles", True))
 RUN_FLYE = bool(config.get("run_flye", False))
 CLEANUP = bool(config.get("cleanup_after_run", True))
 INSERT_SEQUENCES = str(config.get("insert_sequences_fasta", "") or "")
-SNIFFLES_MIN_SUPPORT = str(config.get("sniffles_min_support", "auto")).lower()
 
 wildcard_constraints:
     sample="|".join(SAMPLES),
@@ -80,9 +78,6 @@ def reference_for_version(w):
     """The design itself, or its half-rotated copy."""
     return design_fasta(w) if w.version == "design" else f"work/{w.sample}/rotated_design.fasta"
 
-def sniffles_min_support_option():
-    return "" if SNIFFLES_MIN_SUPPORT == "auto" else f"--minsupport {int(SNIFFLES_MIN_SUPPORT)}"
-
 def insert_sequences_input(w):
     return [str(BASE / INSERT_SEQUENCES)] if INSERT_SEQUENCES else []
 
@@ -113,8 +108,7 @@ def sample_targets(w):
         "alignments/reads_to_rotated_design.bam.bai",
         "plots/read_lengths.png", "plots/read_lengths.pdf", "plots/depth.png", "plots/depth.pdf",
     ]
-    if RUN_SNIFFLES:
-        names.append("sniffles/summary.tsv")
+    names += ["bcftools/summary.tsv", "bcftools/small_variants.tsv"]
     if state["primary"] != "NONE":
         names += [
             "assembly/assembly_oriented.fasta", "assembly/orientation.tsv",
@@ -136,7 +130,9 @@ def differences_option(w, input):
     return "--differences " + shlex.quote(input.differences[0]) if input.differences else ""
 
 SAMPLE_DONE = expand("results/{sample}/analysis.done", sample=SAMPLES)
-FINAL_TARGETS = ["results/summary/all_samples.tsv", "results/summary/replicates.tsv",
+SMALL_VARIANT_TARGETS = ["results/summary/read_small_variants.tsv",
+                         "results/summary/read_small_variant_counts.tsv"]
+FINAL_TARGETS = SMALL_VARIANT_TARGETS + ["results/summary/all_samples.tsv", "results/summary/replicates.tsv",
                  "results/summary/overview.png", "results/summary/overview.pdf"]
 
 
@@ -144,6 +140,12 @@ rule all:
     input:
         FINAL_TARGETS, SAMPLE_DONE,
         ["results/summary/cleanup.done"] if CLEANUP else []
+
+
+rule all_small_variants:
+    # Independent of the assembler checkpoints; useful on an existing run.
+    input:
+        SMALL_VARIANT_TARGETS
 
 
 # ======================================================================================
@@ -265,6 +267,15 @@ rule copy_and_index_design:
     shell:
         "cp {input.design:q} {output.fasta:q}; "
         "samtools faidx {output.fasta:q}"
+
+
+rule index_rotated_design:
+    input:
+        fasta="work/{sample}/rotated_design.fasta"
+    output:
+        index="work/{sample}/rotated_design.fasta.fai"
+    shell:
+        "samtools faidx {input.fasta:q}"
 
 
 # ======================================================================================
@@ -425,40 +436,72 @@ rule check_inserts:
 
 
 # ======================================================================================
-# 9. Sniffles2: structural-variant candidates from the raw reads
-#    Run on the design AND on the rotated design, so the artificial start/end
-#    of the circular FASTA is not a blind spot.
+# 9. BCFtools: haploid small-variant calls on the two linear reference copies.
+#    These are the same reads, not independent samples. Keep coordinates separate.
 # ======================================================================================
-rule run_sniffles:
+rule call_small_variants:
     input:
         bam="results/{sample}/alignments/reads_to_{version}.bam",
         bai="results/{sample}/alignments/reads_to_{version}.bam.bai",
-        reference=reference_for_version
+        reference="work/{sample}/{version}.fasta",
+        fai="work/{sample}/{version}.fasta.fai"
     output:
-        "results/{sample}/sniffles/reads_to_{version}.vcf"
-    threads: THREADS
+        vcf="results/{sample}/bcftools/reads_to_{version}.vcf.gz",
+        csi="results/{sample}/bcftools/reads_to_{version}.vcf.gz.csi"
+    threads: 6
     params:
-        min_sv_length=int(config.get("sniffles_min_sv_length", 50)),
-        min_support=sniffles_min_support_option()
+        mapq=int(config.get("bcftools_min_mapping_quality", 20)),
+        baseq=int(config.get("bcftools_min_base_quality", 13)),
+        depth=int(config.get("bcftools_max_depth", 10000)),
+        filters="QUAL<{} || FORMAT/DP<{}".format(
+            float(config.get("bcftools_min_variant_quality", 20)),
+            int(config.get("bcftools_min_call_depth", 10)))
     log:
-        "results/{sample}/logs/sniffles_{version}.log"
+        "results/{sample}/logs/bcftools_{version}.log"
     shell:
-        "sniffles --input {input.bam:q} --vcf {output:q} --reference {input.reference:q} "
-        "--threads {threads} --minsvlen {params.min_sv_length} {params.min_support} "
-        "> {log:q} 2>&1"
+        "(bcftools mpileup -Ou -f {input.reference:q} "
+        "-q {params.mapq} -Q {params.baseq} -d {params.depth} -L {params.depth} "
+        "--ff UNMAP,SECONDARY,QCFAIL,DUP,SUPPLEMENTARY --ignore-RG "
+        "-a FORMAT/DP,FORMAT/AD,FORMAT/ADF,FORMAT/ADR {input.bam:q} "
+        "| bcftools call --ploidy 1 -mv -Ou "
+        "| bcftools norm -f {input.reference:q} -m -any -Ou "
+        "| bcftools view -i 'GT=\"alt\"' -Ou "
+        "| bcftools sort -Ou "
+        "| bcftools filter -s LowQualDepth -e {params.filters:q} -Oz -o {output.vcf:q}; "
+        "bcftools index -f {output.vcf:q}) > {log:q} 2>&1"
 
 
-rule summarize_sniffles:
+rule summarize_small_variants:
     input:
-        design_vcf="results/{sample}/sniffles/reads_to_design.vcf",
-        rotated_vcf="results/{sample}/sniffles/reads_to_rotated_design.vcf"
+        design_vcf="results/{sample}/bcftools/reads_to_design.vcf.gz",
+        rotated_vcf="results/{sample}/bcftools/reads_to_rotated_design.vcf.gz",
+        design_index="results/{sample}/bcftools/reads_to_design.vcf.gz.csi",
+        rotated_index="results/{sample}/bcftools/reads_to_rotated_design.vcf.gz.csi",
+        code="scripts/summarize_small_variants.py"
     output:
-        "results/{sample}/sniffles/summary.tsv"
+        variants="results/{sample}/bcftools/small_variants.tsv",
+        summary="results/{sample}/bcftools/summary.tsv"
     params:
         length=design_length
     shell:
-        "python3 scripts/summarize_sniffles.py --design-vcf {input.design_vcf:q} "
-        "--rotated-vcf {input.rotated_vcf:q} --length {params.length} --output {output:q}"
+        "python3 {input.code:q} sample --sample {wildcards.sample:q} "
+        "--length {params.length} --design-vcf {input.design_vcf:q} "
+        "--rotated-vcf {input.rotated_vcf:q} --variants {output.variants:q} "
+        "--summary {output.summary:q}"
+
+
+rule collect_small_variants:
+    input:
+        variants=expand("results/{sample}/bcftools/small_variants.tsv", sample=SAMPLES),
+        summaries=expand("results/{sample}/bcftools/summary.tsv", sample=SAMPLES),
+        sample_sheet=str(BASE / "samples.csv"),
+        code="scripts/summarize_small_variants.py"
+    output:
+        variants="results/summary/read_small_variants.tsv",
+        summary="results/summary/read_small_variant_counts.tsv"
+    shell:
+        "python3 {input.code:q} cohort --sample-sheet {input.sample_sheet:q} "
+        "--results-folder results --variants {output.variants:q} --summary {output.summary:q}"
 
 
 # ======================================================================================
@@ -531,17 +574,17 @@ rule make_summary_table:
     input:
         sample_sheet=str(BASE / "samples.csv"),
         per_sample=SAMPLE_DONE,
+        small_variants=SMALL_VARIANT_TARGETS[1],
         code="scripts/make_summary_table.py"
     output:
         summary="results/summary/all_samples.tsv",
         replicates="results/summary/replicates.tsv"
     params:
-        sniffles="yes" if RUN_SNIFFLES else "no",
         flye="yes" if RUN_FLYE else "no"
     shell:
         "python3 scripts/make_summary_table.py --sample-sheet {input.sample_sheet:q} "
         "--results-folder results --summary-out {output.summary:q} "
-        "--replicates-out {output.replicates:q} --sniffles {params.sniffles} --flye {params.flye}"
+        "--replicates-out {output.replicates:q} --flye {params.flye}"
 
 
 rule plot_overview:
@@ -582,3 +625,4 @@ rule cleanup:
         with open(output[0], "w") as handle:
             for path in SAMPLE_DONE:
                 handle.write(path + "\t" + json.dumps(json.loads(Path(path).read_text())) + "\n")
+

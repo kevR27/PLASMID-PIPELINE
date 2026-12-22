@@ -32,10 +32,13 @@ run_flye: true
 flye_timeout_seconds: 7200              # maximum wall-clock time per attempt
 flye_max_coverage: 100       # Flye subsamples very deep data to this; 0 = no subsampling
 
-# Sniffles2: structural-variant candidates (>= min length) from the raw reads.
-run_sniffles: true
-sniffles_min_sv_length: 50
-sniffles_min_support: auto   # "auto" scales to read depth; or a number such as 10
+# BCFtools: haploid SNV/indel calling against the design and rotated design.
+# Low QUAL/depth candidates are retained with a LowQualDepth VCF filter.
+bcftools_min_mapping_quality: 20
+bcftools_min_base_quality: 13
+bcftools_max_depth: 10000       # pileup and indel depth cap (per BAM)
+bcftools_min_variant_quality: 20
+bcftools_min_call_depth: 10
 
 # Check that your inserts are in each assembly. Use one or both:
 #  1) a FASTA with the insert sequences (see config/insert_sequences.fasta.example)
@@ -49,3 +52,4 @@ cleanup_after_run: true
 
 # Enable only to migrate existing validated assemblies for the same unchanged input run.
 reuse_existing_assemblies: false
+

@@ -196,7 +196,7 @@ Do not run manual cleanup concurrently with an assembler or Snakemake.
 | `assembly_vs_design/` | Sequence differences, assembly-derived VCF, read support and circular-origin read evidence |
 | `alignments/` | `reads_to_assembly.bam` (filtered ONT reads aligned to the selected observed assembly FASTA), `reads_to_design.bam`, `reads_to_rotated_design.bam`, depth and coverage; BAMs are coordinate-sorted and indexed for IGV |
 | `blast/` | Whole-plasmid and insert sequence checks |
-| `sniffles/` | Raw-read SV candidates aligned to design and rotated design |
+| `bcftools/` | Haploid raw-read SNV/indel VCFs (BGZF + CSI index), variant table and call counts for each reference |
 | `flye/assembly_raw/` | Unchanged Flye output (even when ~2× expected size) |
 | `flye/assembly_normalized.fasta` | One-copy sequence **only if** tandem copies pass validation |
 | `flye/copy_boundaries.tsv`, `copy_pairwise.tsv` | Boundary evidence and pairwise agreement across repeated units |
@@ -206,6 +206,43 @@ Do not run manual cleanup concurrently with an assembler or Snakemake.
 
 Overall outputs: `results/summary/all_samples.tsv`, `replicates.tsv`, `overview.png` and `overview.pdf`. In the summary, comparisons are named `flye_identity_to_nanoplasty_percent` and `flye_agrees_with_nanoplasty`. 
 
+### Read-based SNVs and small indels (BCFtools)
+
+BCFtools is the only raw-read variant caller. Both original and half-rotated
+design alignments are called with haploid ploidy (1). By default, reads must have
+mapping quality ≥20, bases quality ≥13, and pileups/indel calling are capped at
+10,000 reads per position. Calls below QUAL 20 or filtered read depth 10 are
+retained but marked `LowQualDepth`. Adjust the `bcftools_*` entries in
+`config/config.yaml`; these defaults also apply when older configurations lack
+the new entries.
+
+For each sample, `bcftools/reads_to_design.vcf.gz` and
+`bcftools/reads_to_rotated_design.vcf.gz` (with CSI indexes) can be opened in
+IGV alongside the corresponding BAM and FASTA. The TSV `bcftools/small_variants.tsv`
+reports the reference coordinate system, alleles, quality/filter, haploid
+genotype, depth, allele/strand counts and ALT read fraction. Positions within
+50 bp of either linear reference end are flagged for review. The same variant
+can appear in both reference coordinate systems: counts are deliberately kept
+separate and must not be added. `NO_CALLS` means no non-reference calls reported,
+not proof of perfect identity or sufficient coverage. Even PASS calls need
+read-level review, especially ONT homopolymers and repeats; this haploid caller
+is not designed to detect low-frequency mixtures.
+
+To run just these calls on an existing analysis (no assembly rules):
+
+```bash
+snakemake -s Snakefile --cores 8 all_small_variants --rerun-incomplete -p
+```
+
+This reuses up-to-date BAMs and creates missing read alignments/reference indexes
+as needed. It uses the current sample sheet and reference files; do not reuse
+BAMs aligned to a different design. Results:
+`results/summary/read_small_variants.tsv` (all variant records, including filtered
+ones) and `results/summary/read_small_variant_counts.tsv` (one row per sample).
+The full workflow additionally includes counts/status in `all_samples.tsv`,
+and flags samples with reported candidates for review. Previous legacy SV caller
+result files are not automatically deleted.
+
 ### Flye tandem normalization
 
 The existing `scripts/normalize_flye_tandem.py` is retained. It identifies a reference-unique anchor repeated at approximately plasmid-length intervals, checks repeated units' global sequence identity, and only retains one observed unit when sufficiently concordant. It will fail rather than trim divergent copies. It does **not** replace observed bases with design bases and cannot distinguish assembly duplication from true biological tandem products. Keep the unnormalized Flye FASTA and review read alignments before concluding monomeric plasmid topology.
@@ -214,7 +251,7 @@ The existing `scripts/normalize_flye_tandem.py` is retained. It identifies a ref
 
 - NANOPlasty uses a seed; Flye does not. Agreement is independent corroboration, not proof of error-free assembly.
 - The primary assembly-oriented sequence is compared to the designed reference. A differences VCF from an assembler is **not** equivalent to a raw-read variant call.
-- Sniffles calls SVs above its configured length threshold; small SNVs/indels require assembly comparison and read-level inspection.
+- BCFtools calls haploid SNVs and small indels from mapped reads. There is no dedicated raw-read SV caller; larger differences are assessed through assembly comparison and read-level inspection.
 - `reads_across_origin.tsv` reports linearized-reference origin support; it is supporting sequencing evidence, not an independent biochemical demonstration of circularity.
 - Final validation of each barcode should include the expected length, insert presence, agreement of independent assemblies, read support, and possible contamination or mixed plasmid populations.
 
@@ -294,5 +331,6 @@ number. The original `flye/assembly_raw/assembly.fasta` and GFA remain intact.
 
 The default workflow generates `results/<sample>/alignments/reads_to_assembly.bam` and its `.bam.bai` index by mapping the filtered original Nanopore reads against `results/<sample>/assembly/assembly_oriented.fasta` with `minimap2 -ax map-ont`. Open the BAM in IGV using **that same assembled FASTA** as the reference. This replaces the previous `assembly_to_design.bam` deliverable; it does **not** remove the sequence-level `assembly_vs_design/` comparison, because identifying differences relative to the intended plasmid is still essential.
 
-The separate `reads_to_design.bam` and `reads_to_rotated_design.bam` are retained for variant read support, read-depth summaries, repeat screening, Sniffles2, and reviewing the artificial origin of the circular design. Read-to-assembly mapping can confirm coverage and reveal inconsistencies with the consensus, but the reads were used to build that consensus; mapping them back is not independent proof of correct assembly, repeat copy number, or junction structure.
+The separate `reads_to_design.bam` and `reads_to_rotated_design.bam` are retained for variant read support, read-depth summaries, repeat screening, BCFtools small-variant calling, and reviewing the artificial origin of the circular design. Read-to-assembly mapping can confirm coverage and reveal inconsistencies with the consensus, but the reads were used to build that consensus; mapping them back is not independent proof of correct assembly, repeat copy number, or junction structure.
+
 

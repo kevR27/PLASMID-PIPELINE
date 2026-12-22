@@ -8,6 +8,7 @@ The column `needs_review` is YES when any of these is true:
   - the assembly is not identical to the design
   - Flye (if run) disagrees with NANOPlasty
   - an insert you asked about is not found as a full-length exact match
+  - BCFtools reports non-reference calls (including filtered candidates)
 """
 import argparse
 import csv
@@ -16,6 +17,7 @@ from itertools import combinations
 from pathlib import Path
 
 from compare_sequences import compare
+from summarize_small_variants import SUMMARY_FIELDS
 from plasmid_utils import is_same_circular_sequence, read_single_sequence, read_table, write_table
 
 
@@ -37,7 +39,7 @@ def count_vcf_records(path):
         return sum(1 for line in handle if line.strip() and not line.startswith('#'))
 
 
-def summarize_sample(sample_row, results, use_sniffles, use_flye):
+def summarize_sample(sample_row, results, use_flye):
     sample = sample_row['sample']
     folder = results / sample
     reads = first_row(folder / 'reads' / 'read_stats.tsv')
@@ -65,7 +67,7 @@ def summarize_sample(sample_row, results, use_sniffles, use_flye):
                        'whole_construct_match'):
             row[column] = 'NOT_ASSESSED'
         row.update(retention_screen_result='ASSEMBLY_FAILED', needs_review='YES')
-        add_sniffles(row, folder, use_sniffles)
+        add_small_variants(row, folder)
         add_assembly_status(row, folder, selection, use_flye)
         return row
 
@@ -122,7 +124,7 @@ def summarize_sample(sample_row, results, use_sniffles, use_flye):
                                  'DESIGN_MATCH_LIMITED_READ_SUPPORT' if limited_repeat_support
                                  else 'DESIGN_MATCH_WITH_SPANNING_ALIGNMENTS'))
 
-    add_sniffles(row, folder, use_sniffles)
+    add_small_variants(row, folder)
     add_assembly_status(row, folder, selection, use_flye)
     flye_agrees = not use_flye or row.get('flye_agrees_with_nanoplasty') == 'YES'
     limited_assembly = bool(selection and (
@@ -131,7 +133,8 @@ def summarize_sample(sample_row, results, use_sniffles, use_flye):
         or (selection['flye_normalization'].startswith(('putative_tandem', 'graph_reconstructed')))))
     problem = (orientation['needs_review'] == 'YES' or versus_design['identical'] != 'YES'
                or not flye_agrees or limited_assembly or (insert_rows and inserts_found < len(insert_rows))
-               or repeat_review or limited_repeat_support)
+               or repeat_review or limited_repeat_support
+               or row["read_small_variant_status"] != "NO_CALLS")
     row['whole_construct_match'] = ('YES' if versus_design['identical'] == 'YES' else 'NO')
     row['retention_screen_result'] = ('CONSISTENT_WITH_DESIGN_AND_REPEATS'
                                       if not problem else 'REVIEW_REQUIRED')
@@ -139,13 +142,11 @@ def summarize_sample(sample_row, results, use_sniffles, use_flye):
     return row
 
 
-def add_sniffles(row, folder, use_sniffles):
-    if use_sniffles:
-        sniffles = first_row(folder / 'sniffles' / 'summary.tsv')
-        row.update(sniffles_calls_on_design=sniffles['calls_on_design'],
-                   sniffles_calls_on_rotated_design=sniffles['calls_on_rotated_design'])
-    else:
-        row.update(sniffles_calls_on_design='NOT_RUN', sniffles_calls_on_rotated_design='NOT_RUN')
+def add_small_variants(row, folder):
+    calls = first_row(folder / 'bcftools' / 'summary.tsv')
+    if calls['sample'] != row['sample']:
+        raise ValueError(f"Variant summary sample mismatch: {folder}")
+    row.update({field: calls[field] for field in SUMMARY_FIELDS if field != 'sample'})
 
 
 def add_assembly_status(row, folder, selection, use_flye):
@@ -208,7 +209,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     for name in ('sample-sheet', 'results-folder', 'summary-out', 'replicates-out'):
         parser.add_argument('--' + name, required=True)
-    parser.add_argument('--sniffles', choices=['yes', 'no'], default='yes')
     parser.add_argument('--flye', choices=['yes', 'no'], default='no')
     args = parser.parse_args()
 
@@ -216,7 +216,7 @@ def main():
     with open(args.sample_sheet, newline='') as handle:
         samples = list(csv.DictReader(handle))
 
-    rows = [summarize_sample(s, results, args.sniffles == 'yes', args.flye == 'yes') for s in samples]
+    rows = [summarize_sample(s, results, args.flye == 'yes') for s in samples]
     write_table(args.summary_out, rows, list(dict.fromkeys(k for row in rows for k in row)))
     replicates = compare_replicates(samples, results)
     write_table(args.replicates_out, replicates,
@@ -226,4 +226,5 @@ def main():
 
 if __name__ == '__main__':
     main()
+
 

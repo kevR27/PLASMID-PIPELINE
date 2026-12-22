@@ -140,7 +140,7 @@ def test_orient_script_and_plots(tmp):
             assert (tmp / 'plots' / f'{plot}.{extension}').stat().st_size > 1000
 
 
-def test_inserts_blast_and_sniffles(tmp):
+def test_inserts_and_blast(tmp):
     sequence = 'ACGTTAGC' * 10                      # 80 bp "plasmid"
     design, assembly = tmp / 'design.fasta', tmp / 'assembly.fasta'
     write_fasta_file(design, 'ref', sequence)
@@ -179,17 +179,6 @@ def test_inserts_blast_and_sniffles(tmp):
     summary = read_table(tmp / 'blast_summary.tsv')[0]
     assert float(summary['best_hsp_query_coverage_percent']) == 51.25 and float(summary['query_union_coverage_percent']) == 87.5
 
-    # Sniffles summary: calls near the artificial ends are counted separately
-    header = '##fileformat=VCFv4.2\n##contig=<ID=p,length=1000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n'
-    (tmp / 'design.vcf').write_text(header + 'p\t10\t.\tN\t<DEL>\t.\tPASS\tEND=300;SVTYPE=DEL\n'
-                                    'p\t500\t.\tN\t<INS>\t.\tPASS\tEND=500;SVTYPE=INS\n'
-                                    'p\t600\t.\tN\t<DEL>\t.\tGT\tEND=980;SVTYPE=DEL\n')
-    (tmp / 'rotated.vcf').write_text(header + 'p\t500\t.\tN\t<INS>\t.\tPASS\tEND=500;SVTYPE=INS\n')
-    run('summarize_sniffles.py', '--design-vcf', tmp / 'design.vcf', '--rotated-vcf', tmp / 'rotated.vcf',
-        '--output', tmp / 'sniffles_summary.tsv')
-    row = read_table(tmp / 'sniffles_summary.tsv')[0]
-    assert (row['calls_on_design'], row['pass_on_design'], row['near_ends_of_design']) == ('3', '2', '2'), row
-    assert (row['calls_on_rotated_design'], row['near_ends_of_rotated_design']) == ('1', '0'), row
 
 
 def test_summary_table(tmp):
@@ -221,12 +210,17 @@ def test_summary_table(tmp):
                     ['best_hsp_identity_percent', 'best_hsp_query_coverage_percent', 'query_union_coverage_percent'])
         status = 'FULL_LENGTH_EXACT_SEQUENCE' if sample == 's1' else 'NO_HIT'
         write_table(folder / 'blast' / 'inserts_summary.tsv', [dict(insert_id='ins', status=status)], ['insert_id', 'status'])
-        write_table(folder / 'sniffles' / 'summary.tsv', [dict(calls_on_design=0, calls_on_rotated_design=0)],
-                    ['calls_on_design', 'calls_on_rotated_design'])
+        write_table(folder / 'repeat_integrity' / 'summary.tsv',
+                    [dict(candidate='repeat1', status='SEQUENCE_MATCH', reference_spanning_reads=5)],
+                    ['candidate', 'status', 'reference_spanning_reads'])
+        from summarize_small_variants import summarize, SUMMARY_FIELDS
+        calls = [] if sample == 's1' else [dict(reference_version='design', filter='PASS', type='SNV')]
+        write_table(folder / 'bcftools' / 'summary.tsv', [summarize(sample, calls)], SUMMARY_FIELDS)
     run('make_summary_table.py', '--sample-sheet', sheet, '--results-folder', results,
         '--summary-out', tmp / 'all.tsv', '--replicates-out', tmp / 'rep.tsv')
     rows = {r['sample']: r for r in read_table(tmp / 'all.tsv')}
     assert rows['s1']['needs_review'] == 'NO' and rows['s2']['needs_review'] == 'YES'   # s2 insert missing
+    assert rows['s2']['read_snv_pass_design'] == '1'
     assert rows['s1']['vcf_records'] == '0' and rows['s1']['mapped_mean_depth'] == '42'
     assert read_table(tmp / 'rep.tsv')[0]['identical_circular_sequence'] == 'YES'
 
@@ -239,11 +233,12 @@ def main():
         test_vcf(tmp)
         test_filter_reads_and_config(tmp)
         test_orient_script_and_plots(tmp)
-        test_inserts_blast_and_sniffles(tmp)
+        test_inserts_and_blast(tmp)
         test_summary_table(tmp)
     print('PASS: project files, orientation, comparison, VCF, read filtering, NANOPlasty config, '
-          'plots, insert check, BLAST and Sniffles summaries, summary table')
+          'plots, insert check, BLAST summaries, summary table')
 
 
 if __name__ == '__main__':
     main()
+
